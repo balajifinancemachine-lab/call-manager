@@ -1,0 +1,24 @@
+# Byte-compiled files
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+
+# Runtime binaries & archives
+call_manager_data/platform-tools/
+call_manager_data/scrcpy/
+call_manager_data/*.zip
+*.exe
+*.dll
+
+# Logs
+call_manager_data/logs/
+*.log
+
+# Local files
+numbers.txt
+call_manager_data/config/config.json
+
+# Environments
+.venv/
+venv/

@@ -1,0 +1,19 @@
+{
+    "global": {
+        "delay": 10,
+        "volume": 70,
+        "keep_awake": true,
+        "auto_reconnect": true,
+        "number_mode": "Rotating",
+        "call_duration": 6,
+        "numbers_file": "sample_numbers.txt",
+        "round_robin_index": 0,
+        "speaker_on": true,
+        "sim_slot": null,
+        "auto_start": true,
+        "auto_wifi_reconnect": true,
+        "max_devices": 10,
+        "last_wifi_target": ""
+    },
+    "wifi_devices": {}
+}
