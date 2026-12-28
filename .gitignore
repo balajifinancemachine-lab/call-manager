@@ -22,3 +22,6 @@ call_manager_data/config/config.json
 # Environments
 .venv/
 venv/
+
+target/
+*.lnk
