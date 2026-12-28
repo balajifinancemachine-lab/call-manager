@@ -22,6 +22,3 @@ call_manager_data/config/config.json
 # Environments
 .venv/
 venv/
-# Go packaging artifacts
-go-app/source.zip
-extracted_source/
