@@ -8,11 +8,39 @@ use std::collections::VecDeque;
 use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use theme::{accent_btn, apply_theme, card_frame, header_bar, nav_pill, stat_card, Palette};
+
+struct BusyGuard(Arc<AtomicBool>);
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+struct CallManagerConfig {
+    #[serde(default)]
+    volume: Option<u32>,
+    #[serde(default)]
+    keep_awake: Option<bool>,
+    #[serde(default)]
+    theme: String,
+}
+
+fn load_call_manager_config(root: &std::path::Path) -> CallManagerConfig {
+    let p = root.join("call_manager_data").join("config").join("config.json");
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<CallManagerConfig>(&s).ok())
+        .unwrap_or_default()
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -39,10 +67,11 @@ fn app_dir() -> PathBuf {
 fn find_adb_bin() -> String {
     let bundled = app_dir().join("call_manager_data").join("scrcpy").join("adb.exe");
     if bundled.is_file() {
-        bundled.to_string_lossy().into_owned()
-    } else {
-        "adb".to_string()
+        return bundled.to_string_lossy().into_owned();
     }
+    which::which("adb")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "adb".to_string())
 }
 
 fn run_adb(adb_bin: &str, serial: &str, args: &[&str]) -> Result<String, String> {
@@ -135,7 +164,7 @@ struct CallManagerApp {
     numbers_dirty: bool,
     logs: VecDeque<String>,
     status: String,
-    busy: bool,
+    busy: Arc<AtomicBool>,
     dark: bool,
     tx: Sender<BgMsg>,
     rx: Receiver<BgMsg>,
@@ -144,6 +173,9 @@ struct CallManagerApp {
 impl CallManagerApp {
     fn new(ctx: &egui::Context) -> Self {
         let root = app_dir();
+        let cfg = load_call_manager_config(&root);
+        let dark = cfg.theme.eq_ignore_ascii_case("dark");
+        apply_theme(ctx, dark);
         let adb_bin = find_adb_bin();
         let numbers_path = root.join("numbers.txt");
         let (numbers_text, initial_status) = match fs::read_to_string(&numbers_path) {
@@ -159,15 +191,15 @@ impl CallManagerApp {
             selected_device: String::new(),
             wifi_addr: String::new(),
             phone_input: String::new(),
-            volume: 80,
-            keep_awake: true,
+            volume: cfg.volume.unwrap_or(80).min(100),
+            keep_awake: cfg.keep_awake.unwrap_or(true),
             numbers_path,
             numbers_text,
             numbers_dirty: false,
             logs: VecDeque::new(),
             status: initial_status,
-            busy: false,
-            dark: false,
+            busy: Arc::new(AtomicBool::new(false)),
+            dark,
             tx,
             rx,
         };
@@ -182,13 +214,14 @@ impl CallManagerApp {
         }
     }
     fn refresh_devices(&mut self, ctx: &egui::Context) {
-        if self.busy { return; }
-        self.busy = true;
+        if self.busy.swap(true, Ordering::SeqCst) { return; }
         self.status = "Scanning...".to_string();
         let adb = self.adb_bin.clone();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
+        let busy_flag = Arc::clone(&self.busy);
         thread::spawn(move || {
+            let _guard = BusyGuard(busy_flag);
             let res = run_adb(&adb, "", &["devices", "-l"]).map(|o| parse_adb_devices(&o));
             let _ = tx.send(BgMsg::Devices(res));
             ctx_c.request_repaint();
@@ -202,14 +235,15 @@ impl CallManagerApp {
         cmds: Vec<Vec<String>>,
         refresh_after: bool,
     ) {
-        if self.busy { return; }
+        if self.busy.swap(true, Ordering::SeqCst) { return; }
         let label = label.into();
-        self.busy = true;
         self.status = format!("{label}...");
         let adb = self.adb_bin.clone();
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
+        let busy_flag = Arc::clone(&self.busy);
         thread::spawn(move || {
+            let _guard = BusyGuard(busy_flag);
             let mut last = Ok(String::new());
             for args in cmds {
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -234,7 +268,7 @@ impl CallManagerApp {
     }
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
-            self.busy = false;
+            self.busy.store(false, Ordering::SeqCst);
             match msg {
                 BgMsg::Devices(Ok(devs)) => {
                     self.devices = devs;
@@ -287,6 +321,7 @@ impl eframe::App for CallManagerApp {
         });
 
         let num_count = count_saved_numbers(&self.numbers_text);
+        let is_busy = self.busy.load(Ordering::SeqCst);
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(14, 6))).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -301,10 +336,10 @@ impl eframe::App for CallManagerApp {
                 Tab::Devices => {
                     card_frame(&p).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("Refresh Devices").strong().color(Color32::WHITE)).fill(p.sky)).clicked() {
+                            if ui.add_enabled(!is_busy, egui::Button::new(RichText::new("Refresh Devices").strong().color(Color32::WHITE)).fill(p.sky)).clicked() {
                                 self.refresh_devices(ctx);
                             }
-                            if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("Restart ADB Server").strong().color(Color32::WHITE)).fill(p.amber)).clicked() {
+                            if ui.add_enabled(!is_busy, egui::Button::new(RichText::new("Restart ADB Server").strong().color(Color32::WHITE)).fill(p.amber)).clicked() {
                                 self.spawn_adb_action(
                                     ctx,
                                     "Restart ADB",
@@ -316,7 +351,7 @@ impl eframe::App for CallManagerApp {
                             ui.add_space(16.0);
                             ui.label(RichText::new("Wi-Fi ADB IP:").strong().color(p.muted));
                             ui.add(egui::TextEdit::singleline(&mut self.wifi_addr).desired_width(200.0).hint_text("192.168.0.105:5555"));
-                            if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("Connect").strong().color(Color32::WHITE)).fill(p.indigo)).clicked() {
+                            if ui.add_enabled(!is_busy, egui::Button::new(RichText::new("Connect").strong().color(Color32::WHITE)).fill(p.indigo)).clicked() {
                                 match normalize_address(&self.wifi_addr, 5555) {
                                     Ok(norm) => self.spawn_adb_action(ctx, format!("Connect {norm}"), String::new(), vec![vec!["connect".into(), norm]], true),
                                     Err(e) => { self.status = "Invalid address".to_string(); self.log(e); }
@@ -341,13 +376,13 @@ impl eframe::App for CallManagerApp {
                                     if ui.add(egui::Button::new(RichText::new(&d).strong().color(fg)).fill(bg).stroke(Stroke::new(1.0_f32, p.border)).corner_radius(egui::CornerRadius::same(10))).clicked() {
                                         self.selected_device = d.clone();
                                     }
-                                    if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("Stay On").strong().color(Color32::WHITE)).fill(p.emerald)).clicked() {
+                                    if ui.add_enabled(!is_busy, egui::Button::new(RichText::new("Stay On").strong().color(Color32::WHITE)).fill(p.emerald)).clicked() {
                                         action_req = Some((format!("{d} stayon=true"), d.clone(), vec![vec!["shell".into(), "svc".into(), "power".into(), "stayon".into(), "true".into()]]));
                                     }
-                                    if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("Normal Sleep").strong().color(Color32::WHITE)).fill(p.sky)).clicked() {
+                                    if ui.add_enabled(!is_busy, egui::Button::new(RichText::new("Normal Sleep").strong().color(Color32::WHITE)).fill(p.sky)).clicked() {
                                         action_req = Some((format!("{d} stayon=false"), d.clone(), vec![vec!["shell".into(), "svc".into(), "power".into(), "stayon".into(), "false".into()]]));
                                     }
-                                    if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("End Call").strong().color(Color32::WHITE)).fill(p.rose)).clicked() {
+                                    if ui.add_enabled(!is_busy, egui::Button::new(RichText::new("End Call").strong().color(Color32::WHITE)).fill(p.rose)).clicked() {
                                         action_req = Some((format!("{d} ENDCALL"), d.clone(), vec![vec!["shell".into(), "input".into(), "keyevent".into(), "KEYCODE_ENDCALL".into()]]));
                                     }
                                 });
@@ -380,7 +415,7 @@ impl eframe::App for CallManagerApp {
                         ui.checkbox(&mut self.keep_awake, "Keep device awake during calls");
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("Call Number").strong().color(Color32::WHITE)).fill(p.emerald)).clicked() {
+                            if ui.add_enabled(!is_busy, egui::Button::new(RichText::new("Call Number").strong().color(Color32::WHITE)).fill(p.emerald)).clicked() {
                                 if self.selected_device.is_empty() {
                                     self.status = "No device".to_string();
                                     self.log("Select an online ADB device first.");
@@ -397,7 +432,7 @@ impl eframe::App for CallManagerApp {
                                     self.log("Enter a valid phone number (7-15 digits, optional leading +).");
                                 }
                             }
-                            if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("End Call").strong().color(Color32::WHITE)).fill(p.rose)).clicked() {
+                            if ui.add_enabled(!is_busy, egui::Button::new(RichText::new("End Call").strong().color(Color32::WHITE)).fill(p.rose)).clicked() {
                                 if self.selected_device.is_empty() {
                                     self.status = "No device".to_string();
                                     self.log("Select an online ADB device first.");
@@ -434,9 +469,19 @@ impl eframe::App for CallManagerApp {
                                 if self.numbers_dirty { " *" } else { "" }
                             );
                             if accent_btn(ui, &save_lbl, p.emerald).clicked() {
-                                let tmp = self.numbers_path.with_extension("txt.tmp");
-                                let res = fs::write(&tmp, &self.numbers_text)
-                                    .and_then(|()| fs::rename(&tmp, &self.numbers_path));
+                                let res = (|| -> std::io::Result<()> {
+                                    let parent = self
+                                        .numbers_path
+                                        .parent()
+                                        .filter(|p| !p.as_os_str().is_empty())
+                                        .unwrap_or_else(|| std::path::Path::new("."));
+                                    fs::create_dir_all(parent)?;
+                                    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                                    tmp.write_all(self.numbers_text.as_bytes())?;
+                                    let _ = tmp.as_file().sync_all();
+                                    tmp.persist(&self.numbers_path).map_err(|pe| pe.error)?;
+                                    Ok(())
+                                })();
                                 match res {
                                     Ok(()) => {
                                         self.numbers_dirty = false;
@@ -444,7 +489,6 @@ impl eframe::App for CallManagerApp {
                                         self.log(format!("Saved {}", self.numbers_path.display()));
                                     }
                                     Err(e) => {
-                                        let _ = fs::remove_file(&tmp);
                                         self.status = "Save error".to_string();
                                         self.log(format!("Failed saving {}: {e}", self.numbers_path.display()));
                                     }
