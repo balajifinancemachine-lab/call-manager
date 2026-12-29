@@ -122,7 +122,6 @@ fn count_saved_numbers(text: &str) -> usize {
 enum Tab { Devices, Dialer, Numbers, Logs }
 
 struct CallManagerApp {
-    root: PathBuf,
     adb_bin: String,
     tab: Tab,
     devices: Vec<String>,
@@ -131,7 +130,9 @@ struct CallManagerApp {
     phone_input: String,
     volume: u32,
     keep_awake: bool,
+    numbers_path: PathBuf,
     numbers_text: String,
+    numbers_dirty: bool,
     logs: VecDeque<String>,
     status: String,
     busy: bool,
@@ -144,10 +145,14 @@ impl CallManagerApp {
     fn new(ctx: &egui::Context) -> Self {
         let root = app_dir();
         let adb_bin = find_adb_bin();
-        let numbers_text = fs::read_to_string(root.join("numbers.txt")).unwrap_or_default();
+        let numbers_path = root.join("numbers.txt");
+        let (numbers_text, initial_status) = match fs::read_to_string(&numbers_path) {
+            Ok(txt) => (txt, "Scanning...".to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), "Scanning...".to_string()),
+            Err(e) => (String::new(), format!("numbers.txt read err: {e}")),
+        };
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
-            root,
             adb_bin,
             tab: Tab::Devices,
             devices: Vec::new(),
@@ -156,9 +161,11 @@ impl CallManagerApp {
             phone_input: String::new(),
             volume: 80,
             keep_awake: true,
+            numbers_path,
             numbers_text,
+            numbers_dirty: false,
             logs: VecDeque::new(),
-            status: "Scanning...".to_string(),
+            status: initial_status,
             busy: false,
             dark: false,
             tx,
@@ -408,7 +415,9 @@ impl eframe::App for CallManagerApp {
                                 if let Some(path) = rfd::FileDialog::new().add_filter("Text", &["txt"]).pick_file() {
                                     match fs::read_to_string(&path) {
                                         Ok(txt) => {
+                                            self.numbers_path = path.clone();
                                             self.numbers_text = txt;
+                                            self.numbers_dirty = false;
                                             self.status = "Loaded file".to_string();
                                             self.log(format!("Loaded {}", path.display()));
                                         }
@@ -419,22 +428,33 @@ impl eframe::App for CallManagerApp {
                                     }
                                 }
                             }
-                            if accent_btn(ui, "Save numbers.txt", p.emerald).clicked() {
-                                match fs::write(self.root.join("numbers.txt"), &self.numbers_text) {
+                            let save_lbl = format!(
+                                "Save {}{}",
+                                self.numbers_path.file_name().and_then(|n| n.to_str()).unwrap_or("numbers.txt"),
+                                if self.numbers_dirty { " *" } else { "" }
+                            );
+                            if accent_btn(ui, &save_lbl, p.emerald).clicked() {
+                                let tmp = self.numbers_path.with_extension("txt.tmp");
+                                let res = fs::write(&tmp, &self.numbers_text)
+                                    .and_then(|()| fs::rename(&tmp, &self.numbers_path));
+                                match res {
                                     Ok(()) => {
-                                        self.status = "Saved numbers.txt".to_string();
-                                        self.log("Saved numbers.txt");
+                                        self.numbers_dirty = false;
+                                        self.status = "Saved file".to_string();
+                                        self.log(format!("Saved {}", self.numbers_path.display()));
                                     }
                                     Err(e) => {
+                                        let _ = fs::remove_file(&tmp);
                                         self.status = "Save error".to_string();
-                                        self.log(format!("Failed saving numbers.txt: {e}"));
+                                        self.log(format!("Failed saving {}: {e}", self.numbers_path.display()));
                                     }
                                 }
                             }
                             if accent_btn(ui, "Reload", p.indigo).clicked() {
-                                match fs::read_to_string(self.root.join("numbers.txt")) {
+                                match fs::read_to_string(&self.numbers_path) {
                                     Ok(txt) => {
                                         self.numbers_text = txt;
+                                        self.numbers_dirty = false;
                                         self.status = "Reloaded".to_string();
                                     }
                                     Err(e) => {
@@ -446,7 +466,9 @@ impl eframe::App for CallManagerApp {
                         });
                         ui.add_space(6.0);
                         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            ui.add(egui::TextEdit::multiline(&mut self.numbers_text).desired_width(f32::INFINITY).desired_rows(16).code_editor());
+                            if ui.add(egui::TextEdit::multiline(&mut self.numbers_text).desired_width(f32::INFINITY).desired_rows(16).code_editor()).changed() {
+                                self.numbers_dirty = true;
+                            }
                         });
                     });
                 }
